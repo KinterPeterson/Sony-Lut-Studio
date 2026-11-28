@@ -1,77 +1,54 @@
-# Sony LUT Studio V0.7
+# Sony LUT Studio V0.8
 
-V0.7 is the high-fidelity color-processing upgrade built on the user-tested V0.6 workflow. It keeps the dark-blue Liquid Glass interface, photo browser, folder permissions, queue, LUT manager, favorites, categories, presets, recent exports, EXIF orientation correction, and 0–200% LUT intensity.
+Android photo editing and optional LUT color-grading app. Package: `com.sonylut.studio`.
 
-## V0.7 highlights
+## V0.8 development build
 
-### Float32 color processing
-- LUT math and intensity blending use 32-bit floating-point RGB values.
-- The processing path works one scanline at a time; it does not allocate a full-frame Float32 RGB buffer.
-- The 8-bit ARGB bitmap is quantized only when creating the regular 8-bit preview/JPEG output. The 16-bit PNG path writes the floating-point LUT result directly to 16-bit samples without creating an intermediate 8-bit result bitmap.
-- Tetrahedral interpolation and the existing 0–200% intensity behavior are retained.
+This source is based on the V0.7 source that the user reported as verified. It preserves the V0.7 project structure, launcher logo, bundled LUTs, photo browser, settings, output-folder workflow, custom LUT management, and existing 16-bit PNG/JPEG export choices.
 
-### 16-bit PNG export
-- Adds a streaming PNG encoder that writes standard RGB PNG with 16 bits per channel and lossless DEFLATE compression.
-- The encoder writes bounded IDAT chunks and processes one image row at a time to limit temporary memory use.
-- PNG output includes an sRGB rendering-intent chunk.
-- 16-bit PNG is the default export format. JPEG remains available.
+### New in V0.8
 
-### JPEG export
-- JPEG quality can be selected from 95 to 100; default is 98.
-- JPEG remains lossy at every quality setting.
+- **LUT is optional**: photos can be edited and exported without selecting or applying a LUT. The `不使用 LUT · 仅修图` action clears the active LUT and runs the edit-only path.
+- **Basic photo adjustments**: exposure (EV), contrast, highlights, shadows, whites, blacks, temperature, tint, vibrance and saturation.
+- **Tone curve controls**: master RGB and per-channel red/green/blue S-curve strength controls. These are compact parametric curves, not yet a draggable multi-point curve graph.
+- **Color grading**: shadow, midtone and highlight hue/strength controls (lightweight split-toning implementation).
+- **Crop and rotate**: original, 1:1, 4:3, 3:2, 16:9 and 9:16 centered crop ratios; 90-degree rotation steps.
+- **Per-photo edit recipes**: parameters are stored in SharedPreferences keyed by the photo URI hash and restored when that photo is loaded again.
+- **Processing order**: base photo adjustments are applied before the optional 3D LUT.
+- **Export**: full-resolution source is decoded again for export; edit-only export works with PNG or JPEG.
 
-### Color-space handling
-- Bitmap decoding requests sRGB as the preferred working color space. Android's decoder performs supported source-profile conversion where available.
-- The 16-bit PNG encoder tags its RGB samples as sRGB.
-- This version does not preserve the original embedded ICC profile byte-for-byte, does not expose Display P3 / Adobe RGB working-space selection, and does not yet implement a full ICC profile management UI.
+### Important implementation notes / limitations
 
-### App identity
-- Adds a new camera-aperture / color-cube logo.
-- Integrates the logo into Android launcher icons and the in-app header.
+- Android input decode remains `ARGB_8888`; this is not a true 10/12/16-bit source workflow.
+- The current edit processor computes in Float32 but materializes an `ARGB_8888` bitmap before PNG encoding. The 16-bit PNG file stores expanded 8-bit channel values (x257), so this V0.8 development build does **not** preserve fractional Float32 precision into the 16-bit PNG samples. This needs a direct Float32-to-16-bit scanline encoder in a follow-up hardening pass before claiming a high-precision 16-bit output path for edited images.
+- Tone curves are parametric S-curve strength controls, not arbitrary editable control points.
+- Color grading is a lightweight split-toning approximation; it is not a full color-wheel implementation.
+- HSL per-color mixer and batch-copy/sync of edit recipes are not included in this first V0.8 development package yet.
+- Temperature/tint are approximate RGB multipliers in linear light, not camera-raw white balance reconstruction.
+- Crop uses a centered crop for the chosen aspect ratio; freehand crop framing/drag handles are not implemented yet.
+- Original ICC profile preservation is not implemented. Processing assumes sRGB working values.
 
-## Important precision note
+## Build
 
-This version currently requests Android `ARGB_8888` when decoding the source, so the working input is 8-bit per channel even if a higher-bit-depth source file is selected. A 16-bit PNG output cannot restore color or detail already discarded by the source file. It does preserve the higher-precision floating-point LUT result in a 16-bit-per-channel output container, which can reduce additional quantization loss at the processing/export stage and is useful for subsequent editing. True end-to-end high-bit-depth input, RAW development, and wide-gamut workflows are future work.
+GitHub Actions workflow: `.github/workflows/android-apk.yml`
 
-The preview remains an Android ARGB_8888 bitmap for compatibility and memory control. The high-precision export path is applied to the full-resolution decoded source.
+- `versionCode = 9`
+- `versionName = 0.8`
+- Expected Actions artifact name: `SonyLUTStudio-V0.8-debug`
 
-## Preserved V0.6 functionality
-- App-owned photo browser with subfolder navigation, search, sorting, and multi-select.
-- First selected photo loads immediately; remaining photos enter the pending queue.
-- SAF read/output folder permissions and direct export into the configured output folder.
-- Built-in and custom LUT browser, previews, search, favorites, categories, rename/delete for custom LUTs.
-- Preset save/apply/rename/delete and remembered settings.
-- Full-resolution export, EXIF orientation correction, filename collision avoidance, recent export history, and stay-on-current-photo behavior.
-- Dark-blue Liquid Glass UI.
+Push to `main`, `master`, `v0.7-dev`, or `v0.8-dev`, or run the workflow manually. The source package itself has not been verified with a full Android Gradle build in this environment.
 
-## Build configuration
-- Android Gradle Plugin 8.7.3
-- Gradle 8.9
-- Kotlin 2.0.21
-- JDK 17
-- Compile SDK 35
-- Minimum SDK 29
-- `versionCode = 8`
-- `versionName = "0.7"`
-- GitHub Actions artifact: `SonyLUTStudio-V0.7-debug`
+## Suggested device test checklist
 
-Build from the project root:
+1. Import a photo and open the editor; verify edit-only mode without selecting any LUT.
+2. Adjust exposure, contrast, highlights/shadows, white balance and saturation; apply and compare with the original by holding the preview.
+3. Select `不使用 LUT · 仅修图`, export PNG and JPEG, and verify both output files.
+4. Select a LUT and confirm the order is basic edits first, LUT second.
+5. Test all crop ratios and 90-degree rotations; verify exported orientation and dimensions.
+6. Reopen the same photo and verify its edit values are restored.
+7. Test a large full-resolution photo for memory stability and export duration.
+8. Confirm existing V0.7 LUT browser, custom LUT import, folder browser, settings and export history still work.
 
-```bash
-gradle --no-daemon assembleDebug
-```
+## Preserved V0.7 assets
 
-GitHub Actions builds on pushes to `main` or `master`, or by manual workflow dispatch.
-
-## V0.7 test checklist
-1. Install and launch; verify the new launcher icon and in-app logo.
-2. Confirm existing read/output folder permissions remain available after upgrading from V0.6.
-3. Export a photo as 16-bit PNG; inspect the file with an editor that reports PNG bit depth (it should report 16 bits per channel).
-4. Export the same photo as JPEG at quality 95, 98, and 100.
-5. Compare the 16-bit PNG and JPEG outputs for dimensions, orientation, color appearance, and file size.
-6. Test dark gradients, smooth skies, skin tones, saturated colors, and shadow detail.
-7. Test a large full-resolution photo for memory stability and export completion.
-8. Recheck LUT intensity at 0%, 100%, 150%, and 200%, plus hold-to-compare.
-9. Recheck photo browsing, queue, LUT management, presets, and export history.
-
-The source ZIP is not a substitute for a successful Android build. Build status must be confirmed by Gradle/GitHub Actions and real-device testing.
+Five bundled `.cube` LUTs and the V0.7 launcher/app logo remain in the project.

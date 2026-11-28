@@ -141,6 +141,9 @@ private fun StudioScreen() {
     var showLutBrowser by remember { mutableStateOf(false) }
     var showPresetManager by remember { mutableStateOf(false) }
     var showSavePreset by remember { mutableStateOf(false) }
+    var showEditor by remember { mutableStateOf(false) }
+    var editSettings by remember { mutableStateOf(EditSettings()) }
+    var currentPhotoUri by remember { mutableStateOf<String?>(null) }
     var queue by remember { mutableStateOf<List<PhotoRef>>(emptyList()) }
     var processingJob by remember { mutableStateOf<Job?>(null) }
 
@@ -244,6 +247,8 @@ private fun StudioScreen() {
             originalBitmap?.recycle()
             sourcePhotoFile = cached
             originalBitmap = decoded
+            currentPhotoUri = photo.uri
+            editSettings = loadEditSettings(prefs, photo.uri)
             photoFileName = photo.name
             status = "照片已载入 · EXIF 方向已校正 · 预览最长边不超过 2048 px"
         } catch (e: Exception) {
@@ -264,13 +269,13 @@ private fun StudioScreen() {
             try {
                 val result = withContext(Dispatchers.Default) {
                     val job = coroutineContext[Job]
-                    TetrahedralLutProcessor.apply(source, lut, intensity / 100f) { row, total ->
+                    PhotoEditor.apply(source, editSettings, lut, intensity / 100f) { row, total ->
                         if (row % 32 == 0 || row == total) job?.ensureActive()
                     }
                 }
                 processedBitmap?.recycle()
                 processedBitmap = result
-                status = "处理完成 · LUT 强度 ${intensity.toInt()}% · ${result.width} × ${result.height}"
+                status = "修图完成 · 基础调整 → LUT ${intensity.toInt()}% · ${result.width} × ${result.height}"
                 prefs.edit().putFloat(KEY_INTENSITY, intensity).apply()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -278,6 +283,30 @@ private fun StudioScreen() {
                 status = e.message ?: "LUT 处理失败。"
                 error = true
             } finally { loading = false }
+        }
+    }
+
+    fun applyEditsOnly() {
+        val source = originalBitmap
+        if (source == null || loading) return
+        processingJob?.cancel()
+        processingJob = scope.launch {
+            loading = true
+            error = false
+            status = "正在应用基础修图与色彩调整…"
+            try {
+                val result = withContext(Dispatchers.Default) {
+                    val job = coroutineContext[Job]
+                    PhotoEditor.apply(source, editSettings, null, 0f) { row, total ->
+                        if (row % 32 == 0 || row == total) job?.ensureActive()
+                    }
+                }
+                processedBitmap?.recycle()
+                processedBitmap = result
+                status = "修图完成（未使用 LUT）· ${result.width} × ${result.height}"
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { status = e.message ?: "修图失败。"; error = true }
+            finally { loading = false }
         }
     }
 
@@ -317,8 +346,8 @@ private fun StudioScreen() {
         val sourceFile = sourcePhotoFile
         val lut = lutInfo
         val outputUri = outputTreeUri?.let(Uri::parse)
-        if (sourceFile == null || lut == null) {
-            status = "请先导入照片并选择 LUT。"
+        if (sourceFile == null) {
+            status = "请先导入照片。"
             error = true
             return
         }
@@ -347,27 +376,38 @@ private fun StudioScreen() {
                 val activeLut = lut
                 val activeIntensity = intensity / 100f
                 val base = photoFileName.substringBeforeLast('.', photoFileName).ifBlank { "SonyLUTStudio" }
-                val lutSlug = sanitizeName(lutFileName.substringBeforeLast('.').substringAfter("·").trim().ifBlank { "LUT" })
-                val finalName = uniqueDocumentName(folder, "${sanitizeName(base)}_${lutSlug}", extension)
+                val editSlug = if (activeLut == null) "Edited" else sanitizeName(lutFileName.substringBeforeLast('.').substringAfter("·").trim().ifBlank { "LUT" })
+                val finalName = uniqueDocumentName(folder, "${sanitizeName(base)}_${editSlug}", extension)
                 val tempName = ".sony_lut_${System.currentTimeMillis()}.partial"
                 temporary = folder.createFile(mimeType, tempName)
                     ?: throw IllegalStateException("无法在输出目录创建临时文件。")
                 if (format == "png16") {
-                    status = "正在执行 Float32 LUT 处理并写入 16-bit PNG…"
+                    status = if (activeLut == null) "正在执行 Float32 修图并写入 16-bit PNG…" else "正在执行 Float32 修图 → LUT 并写入 16-bit PNG…"
                     withContext(Dispatchers.Default) {
                         val job = coroutineContext[Job]
                         context.contentResolver.openOutputStream(temporary!!.uri, "w")?.use { out ->
-                            TetrahedralLutProcessor.writePng16(full!!, activeLut, activeIntensity, out) { row, total ->
+                            val edited = PhotoEditor.apply(full!!, editSettings, activeLut, activeIntensity) { row, total ->
                                 if (row % 32 == 0 || row == total) job?.ensureActive()
                             }
+                            try {
+                                Png16Encoder.writeRgb(edited.width, edited.height, out) { y, scanline ->
+                                    val pixels = IntArray(edited.width)
+                                    edited.getPixels(pixels, 0, edited.width, 0, y, edited.width, 1)
+                                    var offset = 1
+                                    for (pixel in pixels) for (shift in intArrayOf(16, 8, 0)) {
+                                        val value = ((pixel ushr shift) and 255) * 257
+                                        scanline[offset++] = (value ushr 8).toByte(); scanline[offset++] = value.toByte()
+                                    }
+                                }
+                            } finally { edited.recycle() }
                             out.flush()
                         } ?: throw IllegalStateException("无法写入 PNG 文件。")
                     }
                 } else {
-                    status = "正在执行 Float32 LUT 处理…"
+                    status = if (activeLut == null) "正在执行 Float32 修图…" else "正在执行 Float32 修图 → LUT…"
                     result = withContext(Dispatchers.Default) {
                         val job = coroutineContext[Job]
-                        TetrahedralLutProcessor.apply(full!!, activeLut, activeIntensity) { row, total ->
+                        PhotoEditor.apply(full!!, editSettings, activeLut, activeIntensity) { row, total ->
                             if (row % 32 == 0 || row == total) job?.ensureActive()
                         }
                     }
@@ -405,7 +445,7 @@ private fun StudioScreen() {
                         .distinctBy { it.uri }.take(10)
                     saveExportHistory(prefs, exportHistory)
                 }
-                status = "导出完成：$finalName · ${full!!.width} × ${full!!.height} px · ${if (format == "png16") "16-bit PNG 无损" else "JPEG 质量 $quality"}"
+                status = "导出完成：$finalName · ${full!!.width} × ${full!!.height} px · ${if (format == "png16") "16-bit PNG" else "JPEG 质量 $quality"}"
             } catch (e: Exception) {
                 status = e.message ?: "导出失败。"
                 error = true
@@ -455,7 +495,7 @@ private fun StudioScreen() {
                 }
                 Column(Modifier.weight(1f).padding(start = 13.dp)) {
                     Text("Sony LUT Studio", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
-                    Text("V0.7 · High Fidelity Color Engine", color = Color(0xFFB6C5D8), fontSize = 12.sp)
+                    Text("V0.8 · Photo Editing & Color Engine", color = Color(0xFFB6C5D8), fontSize = 12.sp)
                 }
                 IconButton(onClick = { showSettings = true }) {
                     Icon(Icons.Rounded.Settings, "设置", tint = Color(0xFFB9D9FF))
@@ -464,7 +504,7 @@ private fun StudioScreen() {
 
             Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                 Text("让色彩，回到你的掌控。", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
-                Text("在一个工作台中完成照片选择、LUT 调色与导出。", color = Color(0xFFB6C5D8), fontSize = 13.sp)
+                Text("独立照片修图、可选 LUT 调色与高质量导出。", color = Color(0xFFB6C5D8), fontSize = 13.sp)
             }
 
             GlassPanel {
@@ -496,7 +536,7 @@ private fun StudioScreen() {
                                     loadPhoto(next)
                                     if (!error) {
                                         queue = queue.filterNot { it.uri == next.uri }
-                                        if (lutInfo != null) applyLut()
+                                        if (lutInfo != null) applyLut() else applyEditsOnly()
                                     }
                                 }
                             }) { Text("加载") }
@@ -511,13 +551,33 @@ private fun StudioScreen() {
             GlassPanel {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Tune, null, tint = Accent)
-                    Text("LUT 调色", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 9.dp))
+                    Text("照片修图", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 9.dp))
+                }
+                Text("无需 LUT 也可以独立完成修图；当前流程为基础修图 → 可选 LUT。", color = Muted, fontSize = 12.sp)
+                Spacer(Modifier.height(8.dp))
+                GlassButton("打开修图与裁剪面板", Icons.Rounded.Tune, enabled = !loading && originalBitmap != null) { showEditor = true }
+                OutlinedButton(onClick = { editSettings = EditSettings(); currentPhotoUri?.let { saveEditSettings(prefs, it, editSettings) }; if (originalBitmap != null) applyEditsOnly() }, enabled = !loading && originalBitmap != null, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), colors = ButtonDefaults.outlinedButtonColors(contentColor = Accent)) { Text("重置修图参数") }
+            }
+
+            GlassPanel {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Tune, null, tint = Accent)
+                    Text("可选 LUT 调色", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(start = 9.dp))
                 }
                 Spacer(Modifier.height(9.dp))
                 Text(lutFileName, color = Color(0xFFE5EDF8), fontSize = 14.sp, fontWeight = FontWeight.Medium)
                 lutInfo?.let { Text("${it.title} · ${it.size}³ · ${it.dataCount} 组 RGB", color = Muted, fontSize = 12.sp) }
                 Spacer(Modifier.height(12.dp))
                 GlassButton("打开 LUT 浏览器", Icons.Rounded.Palette, enabled = !loading) { showLutBrowser = true }
+                OutlinedButton(
+                    onClick = {
+                        selectedLutId = null; lutInfo = null; lutFileName = "仅修图（未使用 LUT）"
+                        prefs.edit().remove(KEY_LAST_LUT).apply()
+                        applyEditsOnly()
+                    }, enabled = !loading && originalBitmap != null,
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = Accent)
+                ) { Text("不使用 LUT · 仅修图") }
                 Spacer(Modifier.height(6.dp))
                 OutlinedButton(
                     onClick = { showPresetManager = true },
@@ -567,7 +627,7 @@ private fun StudioScreen() {
                     }) {
                         PreviewImage(preview)
                         Surface(Modifier.align(Alignment.TopStart).padding(10.dp), color = Color(0xCC101827), shape = RoundedCornerShape(10.dp)) {
-                            Text(if (comparingOriginal || processedBitmap == null) "原图" else "LUT 效果", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                            Text(if (comparingOriginal || processedBitmap == null) "原图" else if (lutInfo == null) "修图效果" else "修图 + LUT", color = Color.White, fontSize = 11.sp, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -600,10 +660,17 @@ private fun StudioScreen() {
                     LinearProgressIndicator(Modifier.fillMaxWidth(), color = Accent, trackColor = Color.White.copy(alpha = .12f))
                 }
                 Spacer(Modifier.height(8.dp))
-                Text("V0.7：Float32 色彩处理、16-bit PNG 无损导出与 JPEG 质量控制；完整保留 V0.6 照片和 LUT 工作流。", color = Color(0xFFCBD7E6), fontSize = 12.sp, lineHeight = 19.sp)
+                Text("V0.8：独立修图与可选 LUT；Float32 调整管线、曲线、色彩分级和裁剪旋转。", color = Color(0xFFCBD7E6), fontSize = 12.sp, lineHeight = 19.sp)
             }
             Text("SONY LUT STUDIO · COLOR WORKFLOW", color = Color(0xFF8295AD), fontSize = 10.sp, modifier = Modifier.align(Alignment.CenterHorizontally))
         }
+    }
+
+    if (showEditor) {
+        EditorDialog(settings = editSettings, onChange = { editSettings = it; currentPhotoUri?.let { uri -> saveEditSettings(prefs, uri, it) } }, onApply = {
+            showEditor = false
+            if (lutInfo != null) applyLut() else applyEditsOnly()
+        }, onClose = { showEditor = false })
     }
 
     if (showSettings) {
@@ -630,7 +697,7 @@ private fun StudioScreen() {
                 if (selected.isNotEmpty()) {
                     val first = selected.first()
                     queue = selected.drop(1)
-                    scope.launch { loadPhoto(first); if (!error && lutInfo != null) applyLut() }
+                    scope.launch { loadPhoto(first); if (!error) { if (lutInfo != null) applyLut() else applyEditsOnly() } }
                 }
             }
         )
@@ -724,6 +791,75 @@ private val Accent = Color(0xFFB9D9FF)
 private val Muted = Color(0xFF9FB9D5)
 
 @Composable
+private fun EditorDialog(settings: EditSettings, onChange: (EditSettings) -> Unit, onApply: () -> Unit, onClose: () -> Unit) {
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(modifier = Modifier.fillMaxWidth(.94f).fillMaxHeight(.9f), shape = RoundedCornerShape(26.dp), color = Color(0xFF17263B), tonalElevation = 8.dp) {
+            Column(Modifier.fillMaxSize().padding(18.dp).verticalScroll(rememberScrollState())) {
+                DialogHeader("照片修图与调色", onClose)
+                Text("基础光线", color = Accent, fontWeight = FontWeight.SemiBold)
+                EditorSlider("曝光", settings.exposureEv, -5f, 5f, "%.2f EV") { onChange(settings.copy(exposureEv = it)) }
+                EditorSlider("对比度", settings.contrast, -100f, 100f) { onChange(settings.copy(contrast = it)) }
+                EditorSlider("高光", settings.highlights, -100f, 100f) { onChange(settings.copy(highlights = it)) }
+                EditorSlider("阴影", settings.shadows, -100f, 100f) { onChange(settings.copy(shadows = it)) }
+                EditorSlider("白色色阶", settings.whites, -100f, 100f) { onChange(settings.copy(whites = it)) }
+                EditorSlider("黑色色阶", settings.blacks, -100f, 100f) { onChange(settings.copy(blacks = it)) }
+                HorizontalDivider(color = Color.White.copy(alpha = .12f), modifier = Modifier.padding(vertical = 10.dp))
+                Text("白平衡与色彩", color = Accent, fontWeight = FontWeight.SemiBold)
+                EditorSlider("色温（冷 ↔ 暖）", settings.temperature, -100f, 100f) { onChange(settings.copy(temperature = it)) }
+                EditorSlider("色调（绿 ↔ 洋红）", settings.tint, -100f, 100f) { onChange(settings.copy(tint = it)) }
+                EditorSlider("自然饱和度", settings.vibrance, -100f, 100f) { onChange(settings.copy(vibrance = it)) }
+                EditorSlider("饱和度", settings.saturation, -100f, 100f) { onChange(settings.copy(saturation = it)) }
+                HorizontalDivider(color = Color.White.copy(alpha = .12f), modifier = Modifier.padding(vertical = 10.dp))
+                Text("色调曲线", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text("主曲线及 RGB 单通道曲线采用可调 S 曲线强度。", color = Muted, fontSize = 11.sp)
+                EditorSlider("RGB 综合曲线", settings.masterCurve, -100f, 100f) { onChange(settings.copy(masterCurve = it)) }
+                EditorSlider("红色通道曲线", settings.redCurve, -100f, 100f) { onChange(settings.copy(redCurve = it)) }
+                EditorSlider("绿色通道曲线", settings.greenCurve, -100f, 100f) { onChange(settings.copy(greenCurve = it)) }
+                EditorSlider("蓝色通道曲线", settings.blueCurve, -100f, 100f) { onChange(settings.copy(blueCurve = it)) }
+                HorizontalDivider(color = Color.White.copy(alpha = .12f), modifier = Modifier.padding(vertical = 10.dp))
+                Text("色彩分级", color = Accent, fontWeight = FontWeight.SemiBold)
+                EditorSlider("阴影色相", settings.shadowHue, 0f, 360f, "%.0f°") { onChange(settings.copy(shadowHue = it)) }
+                EditorSlider("阴影强度", settings.shadowAmount, -100f, 100f) { onChange(settings.copy(shadowAmount = it)) }
+                EditorSlider("中间调色相", settings.midHue, 0f, 360f, "%.0f°") { onChange(settings.copy(midHue = it)) }
+                EditorSlider("中间调强度", settings.midAmount, -100f, 100f) { onChange(settings.copy(midAmount = it)) }
+                EditorSlider("高光色相", settings.highlightHue, 0f, 360f, "%.0f°") { onChange(settings.copy(highlightHue = it)) }
+                EditorSlider("高光强度", settings.highlightAmount, -100f, 100f) { onChange(settings.copy(highlightAmount = it)) }
+                HorizontalDivider(color = Color.White.copy(alpha = .12f), modifier = Modifier.padding(vertical = 10.dp))
+                Text("裁剪与旋转", color = Accent, fontWeight = FontWeight.SemiBold)
+                Text("画幅比例", color = Color.White, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                    listOf("原图", "1:1", "4:3", "3:2", "16:9", "9:16").forEach { ratio ->
+                        FilterChip(selected = settings.cropRatio == ratio, onClick = { onChange(settings.copy(cropRatio = ratio)) }, label = { Text(ratio) })
+                    }
+                }
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Text("旋转 ${settings.rotation}°", color = Color.White)
+                    Row {
+                        TextButton(onClick = { onChange(settings.copy(rotation = (settings.rotation - 90 + 360) % 360)) }) { Text("↶ 90°") }
+                        TextButton(onClick = { onChange(settings.copy(rotation = (settings.rotation + 90) % 360)) }) { Text("↷ 90°") }
+                    }
+                }
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = onApply, modifier = Modifier.fillMaxWidth(), colors = ButtonDefaults.buttonColors(containerColor = Accent, contentColor = Color(0xFF102039))) { Text("应用修图参数并预览") }
+                TextButton(onClick = { onChange(EditSettings()) }, modifier = Modifier.fillMaxWidth()) { Text("重置全部参数", color = Muted) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditorSlider(label: String, value: Float, min: Float, max: Float, format: String = "%.0f", onValue: (Float) -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(top = 7.dp)) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, color = Color(0xFFE5EDF8), fontSize = 12.sp)
+            Text(String.format(Locale.US, format, value), color = Accent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        }
+        Slider(value = value.coerceIn(min, max), onValueChange = onValue, valueRange = min..max,
+            colors = SliderDefaults.colors(thumbColor = Accent, activeTrackColor = Accent, inactiveTrackColor = Color.White.copy(alpha = .18f)))
+    }
+}
+
+@Composable
 private fun SettingsDialog(
     readUri: String?,
     outputUri: String?,
@@ -794,8 +930,8 @@ private fun SettingsDialog(
                 }
                 GlassPanel {
                     Text("关于", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    Text("Sony LUT Studio · Version 0.7 (8)", color = Muted, fontSize = 13.sp)
-                    Text("Float32 色彩处理 · 16-bit PNG · 3D LUT 四面体插值", color = Muted, fontSize = 12.sp)
+                    Text("Sony LUT Studio · Version 0.8 (9)", color = Muted, fontSize = 13.sp)
+                    Text("非破坏性修图 · 曲线与色彩分级 · 可选 3D LUT", color = Muted, fontSize = 12.sp)
                 }
             }
         }
@@ -1279,6 +1415,41 @@ private fun GlassPanel(content: @Composable ColumnScope.() -> Unit) {
 @Composable
 private fun PreviewImage(bitmap: Bitmap) {
     ComposeImage(bitmap.asImageBitmap(), "照片预览", Modifier.fillMaxWidth().heightIn(max = 320.dp).clip(RoundedCornerShape(18.dp)), contentScale = ContentScale.Fit)
+}
+
+private fun editSettingsKey(uri: String) = "photo_edit_${uri.hashCode()}"
+
+private fun loadEditSettings(prefs: android.content.SharedPreferences, uri: String): EditSettings {
+    val raw = prefs.getString(editSettingsKey(uri), null) ?: return EditSettings()
+    return try {
+        val o = JSONObject(raw)
+        EditSettings(
+            exposureEv = o.optDouble("exposure", 0.0).toFloat(), contrast = o.optDouble("contrast", 0.0).toFloat(),
+            highlights = o.optDouble("highlights", 0.0).toFloat(), shadows = o.optDouble("shadows", 0.0).toFloat(),
+            whites = o.optDouble("whites", 0.0).toFloat(), blacks = o.optDouble("blacks", 0.0).toFloat(),
+            temperature = o.optDouble("temperature", 0.0).toFloat(), tint = o.optDouble("tint", 0.0).toFloat(),
+            vibrance = o.optDouble("vibrance", 0.0).toFloat(), saturation = o.optDouble("saturation", 0.0).toFloat(),
+            masterCurve = o.optDouble("masterCurve", 0.0).toFloat(), redCurve = o.optDouble("redCurve", 0.0).toFloat(),
+            greenCurve = o.optDouble("greenCurve", 0.0).toFloat(), blueCurve = o.optDouble("blueCurve", 0.0).toFloat(),
+            shadowHue = o.optDouble("shadowHue", 220.0).toFloat(), shadowAmount = o.optDouble("shadowAmount", 0.0).toFloat(),
+            midHue = o.optDouble("midHue", 35.0).toFloat(), midAmount = o.optDouble("midAmount", 0.0).toFloat(),
+            highlightHue = o.optDouble("highlightHue", 45.0).toFloat(), highlightAmount = o.optDouble("highlightAmount", 0.0).toFloat(),
+            rotation = o.optInt("rotation", 0), cropRatio = o.optString("cropRatio", "原图")
+        )
+    } catch (_: Exception) { EditSettings() }
+}
+
+private fun saveEditSettings(prefs: android.content.SharedPreferences, uri: String, s: EditSettings) {
+    val o = JSONObject().apply {
+        put("exposure", s.exposureEv); put("contrast", s.contrast); put("highlights", s.highlights); put("shadows", s.shadows)
+        put("whites", s.whites); put("blacks", s.blacks); put("temperature", s.temperature); put("tint", s.tint)
+        put("vibrance", s.vibrance); put("saturation", s.saturation); put("masterCurve", s.masterCurve)
+        put("redCurve", s.redCurve); put("greenCurve", s.greenCurve); put("blueCurve", s.blueCurve)
+        put("shadowHue", s.shadowHue); put("shadowAmount", s.shadowAmount); put("midHue", s.midHue)
+        put("midAmount", s.midAmount); put("highlightHue", s.highlightHue); put("highlightAmount", s.highlightAmount)
+        put("rotation", s.rotation); put("cropRatio", s.cropRatio)
+    }
+    prefs.edit().putString(editSettingsKey(uri), o.toString()).apply()
 }
 
 private fun loadEntries(prefs: android.content.SharedPreferences, context: Context): List<LutEntry> {

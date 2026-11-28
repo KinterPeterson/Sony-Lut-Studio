@@ -72,6 +72,8 @@ object TetrahedralLutProcessor {
         }
     }
 
+    internal fun mapPixel(r: Float, g: Float, b: Float, lut: CubeLutInfo, amount: Float, out: FloatArray) = mapRgb(r, g, b, lut, amount, out)
+
     private fun mapRgb(r: Float, g: Float, b: Float, lut: CubeLutInfo, amount: Float, out: FloatArray) {
         val dMin = lut.domainMin
         val dMax = lut.domainMax
